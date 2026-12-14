@@ -424,15 +424,15 @@ def _get_client_ip() -> str:
     o rate limit por IP — o header é escolhido pelo atacante, não um
     dado de confiança.
     """
-    if TRUST_PROXY_HEADERS:
-        # Cloudflare grava o IP real do cliente em CF-Connecting-IP e
-        # SOBRESCREVE esse header a cada requisição, então ele não pode ser
-        # forjado pelo cliente. É a fonte mais confiável quando o nó está
-        # atrás do Cloudflare.
-        cf_ip = _normalize_ip(request.headers.get('CF-Connecting-IP'))
-        if cf_ip:
-            return cf_ip
+    # Cloudflare grava o IP real do cliente em CF-Connecting-IP e
+    # SOBRESCREVE o header a cada requisição. É a fonte estável quando o nó
+    # está atrás do Cloudflare — e o Render reescreve X-Forwarded-For, que
+    # então pode mudar a cada conexão e nunca encher um bucket.
+    cf_ip = _normalize_ip(request.headers.get('CF-Connecting-IP'))
+    if cf_ip:
+        return cf_ip
 
+    if TRUST_PROXY_HEADERS:
         forwarded = request.headers.get('X-Forwarded-For', '')
         if forwarded:
             # As `TRUSTED_PROXY_COUNT` últimas entradas foram escritas pelos
