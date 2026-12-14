@@ -95,6 +95,9 @@ HALVING_INTERVAL = _env('HALVING_INTERVAL', 200_000)
 
 # ─── Blockchain ──────────────────────────────────────────────────
 DEFAULT_DIFFICULTY = _env('DIFFICULTY', 4)
+# Teto da dificuldade: impede que o retarget leve o PoW a um valor
+# inviável (a cadeia ficaria parada). Ver Blockchain.adjust_difficulty.
+MAX_DIFFICULTY = _env('MAX_DIFFICULTY', 10.0)
 COINBASE_SENDER = '0'
 GENESIS_PREV_HASH = '0' * 64
 
@@ -109,6 +112,11 @@ NODE_TIMEOUT = _env('NODE_TIMEOUT', 2.0)
 # remote_addr — caso contrário qualquer cliente forja o header e
 # fura todo o rate limit por IP.
 TRUST_PROXY_HEADERS = _env('TRUST_PROXY_HEADERS', False)
+# Quantos proxies confiáveis existem na frente do nó. O IP do cliente é a
+# entrada de X-Forwarded-For imediatamente à esquerda desses proxies. Com
+# Cloudflare + Render são dois proxies; contar errado dava a todos os
+# usuários o mesmo bucket (o IP do proxy).
+TRUSTED_PROXY_COUNT = _env('TRUSTED_PROXY_COUNT', 1)
 
 # ─── Dados / Persistência ────────────────────────────────────────
 # Caminhos são resolvidos a partir da raiz do projeto, não do diretório

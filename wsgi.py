@@ -63,6 +63,7 @@ def _persist_chain(*_args, **_kwargs):
 
 
 blockchain.on('on_block_mined', _persist_chain)
+blockchain.on('on_chain_replaced', _persist_chain)
 
 # ─── Cria a aplicação Flask ───────────────────────────────────────
 app = create_app(

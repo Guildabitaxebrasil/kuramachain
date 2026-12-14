@@ -21,6 +21,23 @@ def create_lightning_blueprint(lightning_network=None):
     """
     bp = Blueprint('lightning', __name__, url_prefix='/api/lightning')
 
+    # Cota própria para /api/lightning/*: os endpoints abrem canais e
+    # fazem pagamentos sem autenticação, então precisam de limite.
+    from api.routes import AdvancedRateLimiter, _get_client_ip
+    _ln_limiter = AdvancedRateLimiter(max_requests=120, window_seconds=60)
+
+    @bp.before_request
+    def _guard_rate_limit():
+        """Aplica o limite a todas as rotas da Lightning."""
+        if not _ln_limiter.is_allowed(_get_client_ip()):
+            response = jsonify({
+                'error': 'Muitas requisições. Aguarde e tente novamente.',
+                'retry_after': 60,
+            })
+            response.status_code = 429
+            response.headers['Retry-After'] = '60'
+            return response
+
     def _get_ln():
         """Obtém a instância da Lightning Network."""
         if lightning_network is None:

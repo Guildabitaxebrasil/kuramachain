@@ -71,6 +71,12 @@ def create_evm_blueprint(engine) -> Blueprint:
     """
     bp = Blueprint('evm_rpc', __name__)
 
+    # /rpc é aberto (dApps chamam de outra origem) e cada chamada executa
+    # código na EVM. Sem limite, um laço de eth_call/eth_estimateGas
+    # consome CPU sem custo. Cota própria, separada da API principal.
+    from api.routes import AdvancedRateLimiter, _get_client_ip
+    rpc_limiter = AdvancedRateLimiter(max_requests=120, window_seconds=60)
+
     def _estimate_gas(tx: dict) -> str:
         """
         ``eth_estimateGas`` usado pela wallet antes de cada transação.
@@ -173,6 +179,13 @@ def create_evm_blueprint(engine) -> Blueprint:
     def rpc():
         if request.method == 'OPTIONS':
             return ('', 204)
+        if not rpc_limiter.is_allowed(_get_client_ip()):
+            response = jsonify({'jsonrpc': '2.0', 'id': None,
+                                'error': {'code': -32005,
+                                          'message': 'Rate limit excedido'}})
+            response.status_code = 429
+            response.headers['Retry-After'] = '60'
+            return response
         payload = request.get_json(silent=True) or {}
         req_id = payload.get('id', 1)
         method = payload.get('method', '')

@@ -29,7 +29,7 @@ Endpoints Explorer (/api/*):
 Endpoints de Rede (P2P):
   POST /blocks/new              - Receber novo bloco de outro nó
 """
-from flask import Flask, jsonify, request, Response, g, stream_with_context, make_response as _flask_make_response
+from flask import Flask, jsonify, request, Response, g, stream_with_context, make_response as _flask_make_response, current_app, has_app_context
 from flask_cors import CORS
 import requests
 import json
@@ -64,6 +64,7 @@ from config import (
     CORS_ORIGINS, CA_CERT_FILE, NODE_AUTH_HEADER, NETWORK_SECRET,
     SSL_CERT_DIR, P2P_SIGNATURE_HEADER, P2P_PUBKEY_HEADER,
     P2P_REQUIRE_SIGNATURE, TARGET_BLOCK_TIME, TRUST_PROXY_HEADERS,
+    TRUSTED_PROXY_COUNT,
     P2P_TIMESTAMP_HEADER, P2P_NONCE_HEADER, P2P_MAX_CLOCK_DRIFT,
     P2P_MAX_PEERS, P2P_ALLOWED_PORTS,
 )
@@ -231,8 +232,7 @@ class AdvancedRateLimiter:
         self._lock = threading.Lock()
 
     def _evict_expired_buckets(self, now: float):
-        """Remove buckets de IP inativos para evitar vazamento de memória."""
-        # Evita iterar sobre todos os IPs se houver poucos buckets
+        """Remove buckets de IP e wallet inativos para evitar vazamento de memória."""
         if len(self._ip_clients) > self.MAX_IP_BUCKETS:
             expired_ips = [
                 ip for ip, timestamps in self._ip_clients.items()
@@ -241,6 +241,13 @@ class AdvancedRateLimiter:
             for ip in expired_ips:
                 del self._ip_clients[ip]
                 self._rejection_count.pop(ip, None)
+        if len(self._wallet_clients) > self.MAX_IP_BUCKETS:
+            expired_wallets = [
+                w for w, timestamps in self._wallet_clients.items()
+                if not timestamps or (now - timestamps[-1]) > self.window_seconds * 2
+            ]
+            for w in expired_wallets:
+                del self._wallet_clients[w]
 
     def is_allowed(self, ip: str, wallet: str = None) -> bool:
         now = time.time()
@@ -249,14 +256,21 @@ class AdvancedRateLimiter:
             self._evict_expired_buckets(now)
 
             # Penalidade adaptativa com decaimento: IPs com muitas rejeições
-            # têm limite reduzido, mas a penalidade decai com o tempo.
+            # têm limite reduzido; a penalidade decai e volta a 0 após uma janela
+            # sem rejeições.
             rejections = self._rejection_count.get(ip, 0)
-            # Decaimento: reduz penalidade após window_seconds sem rejeições
-            if rejections > 0 and (now - self._rejection_count.get(f'{ip}_last', 0)) > self.window_seconds:
-                # Gradualmente reduz a penalidade (metade a cada janela)
-                decay_factor = max(1, rejections // 2)
-                self._rejection_count[ip] = decay_factor
-                rejections = decay_factor
+            if rejections > 0:
+                last = self._rejection_count.get(f'{ip}_last', 0)
+                # Se passou uma janela sem rejeições, reduz a penalidade pela metade.
+                # Após duas janelas sem rejeição, volta a 0 (sem penalidade).
+                elapsed = now - last
+                if elapsed > self.window_seconds * 2:
+                    self._rejection_count[ip] = 0
+                    rejections = 0
+                elif elapsed > self.window_seconds:
+                    decay_factor = max(1, rejections // 2)
+                    self._rejection_count[ip] = decay_factor
+                    rejections = decay_factor
             effective_max = max(1, self.max_requests - rejections * 5)
 
             # Rate limit por IP
@@ -301,6 +315,19 @@ class AdvancedRateLimiter:
             self._rejection_count[f'{ip}_last'] = time.time()
 
 rate_limiter = AdvancedRateLimiter(max_requests=60, window_seconds=60)
+
+
+def _get_limiter(name: str, fallback: AdvancedRateLimiter) -> AdvancedRateLimiter:
+    """Devolve o limiter da aplicação atual, ou o global como reserva.
+
+    Cada app tem os seus buckets (ver create_app). O global fica apenas
+    para quando não há contexto de aplicação.
+    """
+    if has_app_context():
+        limiter = current_app.extensions.get(name)
+        if limiter is not None:
+            return limiter
+    return fallback
 
 # Mineração externa tem cota própria. O minerador faz duas requisições por
 # bloco (template + submit); no limite global de 60/min ele seria bloqueado
@@ -400,9 +427,16 @@ def _get_client_ip() -> str:
     if TRUST_PROXY_HEADERS:
         forwarded = request.headers.get('X-Forwarded-For', '')
         if forwarded:
-            # O último IP é o adicionado pelo proxy mais próximo, que
-            # é o único confiável quando há uma cadeia de proxies.
-            return forwarded.split(',')[-1].strip()
+            # As `TRUSTED_PROXY_COUNT` últimas entradas foram escritas pelos
+            # proxies confiáveis (Render, Cloudflare). O IP do cliente é a
+            # entrada imediatamente à esquerda delas. Usar a última (-1)
+            # devolvia o IP do proxy e dava a todos o mesmo bucket.
+            parts = [p.strip() for p in forwarded.split(',') if p.strip()]
+            index = len(parts) - TRUSTED_PROXY_COUNT - 1
+            if index >= 0:
+                return parts[index]
+            if parts:
+                return parts[0]
     return request.remote_addr or 'unknown'
 
 def _verified_request(method: str, url: str, **kwargs) -> requests.Response:
@@ -595,7 +629,8 @@ def rate_limit(f):
             elif 'sender_address' in data:
                 wallet = data.get('sender_address')
 
-        if not rate_limiter.is_allowed(ip, wallet):
+        limiter = _get_limiter('rate_limiter', rate_limiter)
+        if not limiter.is_allowed(ip, wallet):
             response = jsonify({
                 'error': 'Muitas requisições. Aguarde e tente novamente.',
                 'retry_after': 60
@@ -607,16 +642,16 @@ def rate_limit(f):
         try:
             response = f(*args, **kwargs)
         except Exception as e:
-            rate_limiter.register_rejection(ip)
+            limiter.register_rejection(ip)
             raise e
 
         # ─── X-RateLimit Headers (M-01) ────────────────────────
         if isinstance(response, tuple):
             response = _flask_make_response(response)
         if hasattr(response, 'headers'):
-            response.headers['X-RateLimit-Limit'] = str(rate_limiter.max_requests)
-            response.headers['X-RateLimit-Window'] = str(rate_limiter.window_seconds)
-            response.headers['X-RateLimit-Policy'] = 'ip;w=' + str(rate_limiter.window_seconds)
+            response.headers['X-RateLimit-Limit'] = str(limiter.max_requests)
+            response.headers['X-RateLimit-Window'] = str(limiter.window_seconds)
+            response.headers['X-RateLimit-Policy'] = 'ip;w=' + str(limiter.window_seconds)
 
         return response
     return decorated
@@ -632,7 +667,8 @@ def rate_limit_mining(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         ip = _get_client_ip()
-        if not mining_rate_limiter.is_allowed(ip):
+        limiter = _get_limiter('mining_rate_limiter', mining_rate_limiter)
+        if not limiter.is_allowed(ip):
             return jsonify({
                 'error': 'Muitas requisições de mineração. Aguarde e tente novamente.',
                 'retry_after': 60
@@ -641,15 +677,15 @@ def rate_limit_mining(f):
         try:
             response = f(*args, **kwargs)
         except Exception as e:
-            mining_rate_limiter.register_rejection(ip)
+            limiter.register_rejection(ip)
             raise e
 
         if isinstance(response, tuple):
             response = _flask_make_response(response)
         if hasattr(response, 'headers'):
-            response.headers['X-RateLimit-Limit'] = str(mining_rate_limiter.max_requests)
-            response.headers['X-RateLimit-Window'] = str(mining_rate_limiter.window_seconds)
-            response.headers['X-RateLimit-Policy'] = 'ip;w=' + str(mining_rate_limiter.window_seconds)
+            response.headers['X-RateLimit-Limit'] = str(limiter.max_requests)
+            response.headers['X-RateLimit-Window'] = str(limiter.window_seconds)
+            response.headers['X-RateLimit-Policy'] = 'ip;w=' + str(limiter.window_seconds)
 
         return response
     return decorated
@@ -663,7 +699,8 @@ def rate_limit_peer(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         peer_id = request.headers.get(P2P_PUBKEY_HEADER, _get_client_ip())
-        if not p2p_rate_limiter.is_allowed(peer_id):
+        limiter = _get_limiter('p2p_rate_limiter', p2p_rate_limiter)
+        if not limiter.is_allowed(peer_id):
             response = jsonify({
                 'error': 'Rate limit P2P excedido. Aguarde.',
                 'retry_after': 60
@@ -675,7 +712,7 @@ def rate_limit_peer(f):
             response = f(*args, **kwargs)
             return response
         except Exception as e:
-            p2p_rate_limiter.register_rejection(peer_id)
+            limiter.register_rejection(peer_id)
             raise e
     return decorated
 
@@ -762,6 +799,16 @@ def create_app(blockchain: Blockchain = None, node_address: str = None,
     app = Flask(__name__)
     app.config['MAX_CONTENT_LENGTH'] = 1024 * 100  # 100 KB max payload
     CORS(app, origins=CORS_ORIGINS)
+
+    # ─── Limitadores por aplicação ──────────────────────────
+    # Cada app tem buckets próprios: sem isto, dois apps no mesmo
+    # processo (testes, rede multi-nó) dividiam a cota de 60 req/min
+    # e um derrubava o outro com 429.
+    app.extensions['rate_limiter'] = AdvancedRateLimiter(
+        max_requests=60, window_seconds=60)
+    app.extensions['mining_rate_limiter'] = AdvancedRateLimiter(
+        max_requests=600, window_seconds=60)
+    app.extensions['p2p_rate_limiter'] = p2p_rate_limiter
 
     # ─── Swagger / OpenAPI ─────────────────────────────────────
     app.config['SWAGGER'] = {
@@ -1379,8 +1426,8 @@ Documentação completa dos endpoints e schemas.
 
     @app.route('/nodes/register', methods=['POST'])
     @rate_limit
-    @rate_limit_peer
     @_require_p2p_auth
+    @rate_limit_peer
     @require_p2p_nonce
     def register_nodes():
         """
@@ -1450,8 +1497,8 @@ Documentação completa dos endpoints e schemas.
 
     @app.route('/nodes/resolve', methods=['POST'])
     @rate_limit
-    @rate_limit_peer
     @_require_p2p_auth
+    @rate_limit_peer
     @require_p2p_nonce
     def consensus():
         """
@@ -1500,6 +1547,7 @@ Documentação completa dos endpoints e schemas.
         }), 200
 
     @app.route('/validate', methods=['GET'])
+    @rate_limit
     def validate():
         """
         Valida a integridade de toda a blockchain.
@@ -1526,6 +1574,7 @@ Documentação completa dos endpoints e schemas.
         }), 200
 
     @app.route('/stats', methods=['GET'])
+    @rate_limit
     def stats():
         """
         Retorna estatísticas da blockchain.
@@ -1590,8 +1639,8 @@ Documentação completa dos endpoints e schemas.
 
     @app.route('/blocks/new', methods=['POST'])
     @rate_limit
-    @rate_limit_peer
     @_require_p2p_auth
+    @rate_limit_peer
     @require_p2p_nonce
     def receive_block():
         """
@@ -1958,8 +2007,8 @@ Documentação completa dos endpoints e schemas.
 
     @app.route('/api/nodes/sync', methods=['POST'])
     @rate_limit
-    @rate_limit_peer
     @_require_p2p_auth
+    @rate_limit_peer
     @require_p2p_nonce
     def api_nodes_sync():
         """

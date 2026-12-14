@@ -21,7 +21,7 @@ from config import (
     MIN_TRANSACTION_AMOUNT, MIN_TRANSACTION_FEE, COINBASE_SENDER,
     TOKEN_NAME, TOKEN_SYMBOL,
     DIFFICULTY_ADJUST_INTERVAL, TARGET_BLOCK_TIME, MAX_DIFFICULTY_JUMP,
-    CHAIN_FILE
+    MAX_DIFFICULTY, CHAIN_FILE
 )
 
 
@@ -406,6 +406,10 @@ class Blockchain:
         janela atípica (máquina ligada em rajada, nó parado) não jogue a
         dificuldade para o outro extremo.
 
+        A dificuldade tem teto MAX_DIFFICULTY para que a mineração não se
+        torne inviável e para permitir recuperação quando a cadeia é
+        minerada em excesso.
+
         THREAD-SAFE: protegido por _difficulty_lock para prevenir
         race conditions com recebimento de blocos via P2P.
         """
@@ -434,7 +438,8 @@ class Blockchain:
             delta = math.log(target_time / time_span, 16)
             delta = max(-MAX_DIFFICULTY_JUMP, min(MAX_DIFFICULTY_JUMP, delta))
 
-            self.difficulty = max(1.0, round(self.difficulty + delta, 3))
+            self.difficulty = max(1.0, min(MAX_DIFFICULTY,
+                                           round(self.difficulty + delta, 3)))
 
     # ─── Recompensa e Halving ──────────────────────────────────────
 
@@ -951,16 +956,18 @@ class Blockchain:
             if self.get_total_supply() + coinbase.amount > TOTAL_SUPPLY_CAP + 0.01:
                 raise ValueError('Supply cap excedido pela coinbase')
 
-            # ─── Entra na cadeia ───────────────────────────────
-            block.hash = calculated
-            self.chain.append(block)
+            # ─── Entra na cadeia (protegido por _chain_lock) ───────
+            # Evita corrida com mineração e /blocks/new.
+            with self._chain_lock:
+                block.hash = calculated
+                self.chain.append(block)
 
-            mined_ids = {tx.transaction_id for tx in block.transactions[1:]}
-            with self._mempool_lock:
-                self.pending_transactions = [
-                    tx for tx in self.pending_transactions
-                    if tx.transaction_id not in mined_ids
-                ]
+                mined_ids = {tx.transaction_id for tx in block.transactions[1:]}
+                with self._mempool_lock:
+                    self.pending_transactions = [
+                        tx for tx in self.pending_transactions
+                        if tx.transaction_id not in mined_ids
+                    ]
 
             self.adjust_difficulty()
 
