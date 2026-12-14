@@ -425,6 +425,14 @@ def _get_client_ip() -> str:
     dado de confiança.
     """
     if TRUST_PROXY_HEADERS:
+        # Cloudflare grava o IP real do cliente em CF-Connecting-IP e
+        # SOBRESCREVE esse header a cada requisição, então ele não pode ser
+        # forjado pelo cliente. É a fonte mais confiável quando o nó está
+        # atrás do Cloudflare.
+        cf_ip = _normalize_ip(request.headers.get('CF-Connecting-IP'))
+        if cf_ip:
+            return cf_ip
+
         forwarded = request.headers.get('X-Forwarded-For', '')
         if forwarded:
             # As `TRUSTED_PROXY_COUNT` últimas entradas foram escritas pelos
